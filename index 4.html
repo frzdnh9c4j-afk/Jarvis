@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Mi asistente holográfico</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#020b14;color:#c9f4ff;font:17px/1.45 -apple-system,system-ui,sans-serif}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover;transform:scaleX(-1);opacity:.28}
+canvas{touch-action:none}
+#hands{pointer-events:none}
+#status,#said{position:fixed;left:0;right:0;text-align:center;padding:0 20px;pointer-events:none;text-shadow:0 0 12px #020b14}
+#status{top:calc(16px + env(safe-area-inset-top))}
+#said{bottom:calc(92px + env(safe-area-inset-bottom));font-size:20px}
+#mic{position:fixed;bottom:calc(24px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%)}
+button{min-height:52px;padding:0 28px;border:1px solid #39d5ff;border-radius:26px;background:#06283bdd;color:#e6fbff;font:inherit;font-weight:600}
+button.on{background:#39d5ff;color:#02131d}
+#start{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;padding:24px;background:#020b14ee;text-align:center}
+#start h1{margin:0;font-size:34px;line-height:1.1}
+#start p{margin:0;max-width:34em}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<canvas id="scene"></canvas>
+<canvas id="hands"></canvas>
+<div id="status" role="status"></div>
+<div id="said" aria-live="polite"></div>
+<button id="mic" hidden>Hablar</button>
+<section id="start">
+  <h1>Mi asistente holográfico</h1>
+  <p><b>Pellizca sobre el objeto</b> para moverlo. <b>Pellizca fuera</b> para girarlo. <b>Pellizca con las dos manos</b> para ampliarlo.</p>
+  <button id="go">Empezar</button>
+  <p id="err"></p>
+</section>
+
+<script type="module">
+// ===== AJUSTES: cambia esto a tu gusto =====
+const NOMBRE = 'jefe';        // cómo te llama
+const COLOR = 0x39d5ff;       // color inicial
+const PELLIZCO = 0.35;        // más alto = detecta el pellizco antes
+const SUAVIZADO = 0.45;       // más bajo = más suave pero más lento
+
+const THREE_URL = 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const MP_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+const $ = id => document.getElementById(id);
+const video = $('video'), overlay = $('hands'), ctx = overlay.getContext('2d');
+let THREE, renderer, scene, camera, object, landmarker;
+let color = COLOR, shape = 'esfera', spin = true, lastVideoTime = -1;
+let hands = [], prev = null, pinched = {};
+
+// ===== OBJETO 3D =====
+const SHAPES = {
+  esfera: () => new THREE.IcosahedronGeometry(1, 2),
+  cubo: () => new THREE.BoxGeometry(1.5, 1.5, 1.5, 3, 3, 3),
+  anillo: () => new THREE.TorusGeometry(0.9, 0.32, 14, 40),
+  diamante: () => new THREE.OctahedronGeometry(1.2, 1),
+};
+function build() {
+  const old = object;
+  object = new THREE.Group();
+  const geo = SHAPES[shape]();
+  const glow = { color, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false };
+  object.add(new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ ...glow, opacity: 0.1 })));
+  object.add(new THREE.LineSegments(new THREE.WireframeGeometry(geo), new THREE.LineBasicMaterial({ ...glow, opacity: 0.75 })));
+  object.add(new THREE.Points(geo, new THREE.PointsMaterial({ ...glow, size: 0.05 })));
+  for (const [r, tilt] of [[1.6, 1.2], [1.8, 1.9]]) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.008, 6, 100), new THREE.MeshBasicMaterial({ ...glow, opacity: 0.6 }));
+    ring.rotation.x = tilt;
+    object.add(ring);
+  }
+  if (old) {
+    object.position.copy(old.position);
+    object.quaternion.copy(old.quaternion);
+    object.scale.copy(old.scale);
+    scene.remove(old);
+    old.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
+  }
+  scene.add(object);
+}
+function resize() {
+  const ratio = Math.min(devicePixelRatio, 2);
+  renderer.setPixelRatio(ratio);
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  overlay.width = innerWidth * ratio;
+  overlay.height = innerHeight * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+}
+const unitsPerPx = () => 2 * camera.position.z * Math.tan(camera.fov * Math.PI / 360) / innerHeight;
+function objectOnScreen() {
+  const u = unitsPerPx();
+  return { x: innerWidth / 2 + object.position.x / u, y: innerHeight / 2 - object.position.y / u, r: 1.4 * object.scale.x / u };
+}
+function rotate(dx, dy) {
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(dy * 0.008, dx * 0.008, 0));
+  object.quaternion.premultiply(q);
+}
+const setScale = s => object.scale.setScalar(Math.min(4, Math.max(0.25, s)));
+
+// ===== MANOS =====
+const LINKS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function toScreen(p) { // la imagen va en espejo y recortada para llenar la pantalla
+  const k = Math.max(innerWidth / video.videoWidth, innerHeight / video.videoHeight);
+  const w = video.videoWidth * k, h = video.videoHeight * k;
+  return { x: (innerWidth - w) / 2 + (1 - p.x) * w, y: (innerHeight - h) / 2 + p.y * h };
+}
+function readHands(result) {
+  const before = hands, nextPinched = {};
+  hands = result.landmarks.map((lm, i) => {
+    const pts = lm.map(toScreen);
+    let id = result.handedness?.[i]?.[0]?.categoryName || 'mano';
+    if (id in nextPinched) id += i;
+    const ratio = dist(pts[4], pts[8]) / (dist(pts[0], pts[9]) || 1);
+    const pinch = ratio < (pinched[id] ? PELLIZCO * 1.4 : PELLIZCO);
+    nextPinched[id] = pinch;
+    const raw = { x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2 };
+    const old = before.find(h => h.id === id)?.at;
+    const at = old ? { x: old.x + (raw.x - old.x) * SUAVIZADO, y: old.y + (raw.y - old.y) * SUAVIZADO } : raw;
+    return { id, pts, pinch, at };
+  });
+  pinched = nextPinched;
+}
+function applyGesture() {
+  const p = hands.filter(h => h.pinch).sort((a, b) => a.id < b.id ? -1 : 1);
+  const key = p.map(h => h.id).join('+');
+  if (!p.length) { prev = null; return; }
+  if (!prev || prev.key !== key) {
+    const o = objectOnScreen();
+    prev = { key, mode: p.length > 1 ? 'zoom' : dist(p[0].at, o) < Math.max(o.r, 90) ? 'move' : 'turn' };
+  } else if (prev.mode === 'zoom') {
+    const d = dist(p[0].at, p[1].at);
+    setScale(object.scale.x * d / Math.max(prev.d, 20));
+  } else {
+    const dx = p[0].at.x - prev.at.x, dy = p[0].at.y - prev.at.y;
+    if (prev.mode === 'move') {
+      object.position.x += dx * unitsPerPx();
+      object.position.y -= dy * unitsPerPx();
+    } else rotate(dx, dy);
+  }
+  prev.at = { ...p[0].at };
+  if (p[1]) prev.d = dist(p[0].at, p[1].at);
+}
+function drawHands() {
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  ctx.lineWidth = 2;
+  for (const h of hands) {
+    ctx.strokeStyle = '#39d5ff99';
+    ctx.beginPath();
+    for (const [a, b] of LINKS) { ctx.moveTo(h.pts[a].x, h.pts[a].y); ctx.lineTo(h.pts[b].x, h.pts[b].y); }
+    ctx.stroke();
+    ctx.strokeStyle = ctx.fillStyle = h.pinch ? '#ffffff' : '#39d5ff';
+    ctx.beginPath();
+    ctx.arc(h.at.x, h.at.y, h.pinch ? 12 : 20, 0, 7);
+    h.pinch ? ctx.fill() : ctx.stroke();
+  }
+}
+
+// ===== VOZ =====
+const COLORS = { azul: 0x39d5ff, rojo: 0xff4a4a, verde: 0x4dff9a, dorado: 0xffc94d, morado: 0xb57bff, blanco: 0xffffff };
+function speak(text) {
+  $('said').textContent = text;
+  if (!('speechSynthesis' in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'es-ES';
+  speechSynthesis.speak(u);
+}
+function command(text) {
+  const t = text.toLowerCase();
+  const c = Object.keys(COLORS).find(k => t.includes(k)), s = Object.keys(SHAPES).find(k => t.includes(k));
+  if (c || s) {
+    if (c) color = COLORS[c];
+    if (s) shape = s;
+    build();
+    return 'Hecho, ' + NOMBRE + '.';
+  }
+  if (/hora/.test(t)) return 'Son las ' + new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) + '.';
+  if (/grande|ampl/.test(t)) { setScale(object.scale.x * 1.5); return 'Ampliando.'; }
+  if (/pequeñ|reduc/.test(t)) { setScale(object.scale.x / 1.5); return 'Reduciendo.'; }
+  if (/para|quieto/.test(t)) { spin = false; return 'Rotación detenida.'; }
+  if (/gira/.test(t)) { spin = true; return 'Girando.'; }
+  if (/centr|reinici/.test(t)) { object.position.set(0, 0, 0); setScale(1); return 'Objeto centrado.'; }
+  if (/hola|buen/.test(t)) return 'Hola, ' + NOMBRE + '. ¿Qué necesitas?';
+  return 'Todavía no sé hacer eso.'; // aquí se conectaría una IA más adelante
+}
+function setupVoice() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return;
+  const rec = new SR(), mic = $('mic');
+  let on = false;
+  rec.lang = 'es-ES';
+  mic.hidden = false;
+  const state = v => { on = v; mic.classList.toggle('on', v); mic.textContent = v ? 'Te escucho…' : 'Hablar'; };
+  mic.onclick = () => {
+    if (on) return rec.stop();
+    speechSynthesis?.cancel();
+    try { rec.start(); state(true); } catch { state(false); }
+  };
+  rec.onresult = e => speak(command(e.results[0][0].transcript));
+  rec.onend = () => { state(false); video.play().catch(() => {}); };
+  rec.onerror = e => {
+    state(false);
+    $('said').textContent = e.error === 'no-speech' ? 'No te he oído.' : 'No puedo usar la voz (' + e.error + '). Revisa el micrófono y Dictado en Ajustes.';
+  };
+}
+
+// ===== TOQUE: arrastrar con el dedo también gira =====
+let touch = null;
+$('scene').onpointerdown = e => { touch = { x: e.clientX, y: e.clientY }; };
+$('scene').onpointermove = e => { if (touch && object) { rotate(e.clientX - touch.x, e.clientY - touch.y); touch = { x: e.clientX, y: e.clientY }; } };
+$('scene').onpointerup = $('scene').onpointercancel = () => { touch = null; };
+
+// ===== ARRANQUE =====
+function loop() {
+  requestAnimationFrame(loop);
+  if (landmarker && video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    readHands(landmarker.detectForVideo(video, performance.now()));
+    applyGesture();
+    drawHands();
+    const mode = { move: 'Moviendo', turn: 'Girando', zoom: 'Ampliando' }[prev?.mode];
+    $('status').textContent = mode || (hands.length ? 'Mano detectada: pellizca' : 'Enseña las manos a la cámara');
+  }
+  if (spin && !prev && !touch) object.rotation.y += 0.004;
+  renderer.render(scene, camera);
+}
+$('go').onclick = async () => {
+  const go = $('go'), err = $('err');
+  go.disabled = true;
+  err.textContent = 'Pidiendo permiso para la cámara…';
+  if ('speechSynthesis' in window) speechSynthesis.speak(new SpeechSynthesisUtterance('')); // Safari exige un toque para activar la voz
+  let stream;
+  try {
+    if (!navigator.mediaDevices) throw new Error('Abre esta página en Safari desde una dirección https://');
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    err.textContent = 'Cargando el seguimiento de manos. La primera vez tarda un poco…';
+    const [three, mp] = await Promise.all([import(THREE_URL), import(MP_URL + '/vision_bundle.mjs')]);
+    THREE = three;
+    const files = await mp.FilesetResolver.forVisionTasks(MP_URL + '/wasm');
+    const make = delegate => mp.HandLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: MODEL_URL, delegate }, runningMode: 'VIDEO', numHands: 2 });
+    landmarker = await make('GPU').catch(() => make('CPU'));
+    renderer ??= new THREE.WebGLRenderer({ canvas: $('scene'), alpha: true, antialias: true });
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100);
+    camera.position.z = 6;
+    build();
+    resize();
+    addEventListener('resize', resize);
+    setupVoice();
+    $('start').hidden = true;
+    speak('Sistema en línea. Hola, ' + NOMBRE + '.');
+    loop();
+  } catch (e) {
+    stream?.getTracks().forEach(t => t.stop());
+    go.disabled = false;
+    err.textContent = e.name === 'NotAllowedError' ? 'No hay permiso para la cámara. Actívalo en los ajustes de esta web en Safari y vuelve a intentarlo.' : 'No ha funcionado: ' + e.message;
+  }
+};
+</script>
+</body>
+</html>
